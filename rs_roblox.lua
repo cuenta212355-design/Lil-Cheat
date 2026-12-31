@@ -135,7 +135,20 @@ local npcSet = {}
 local ffa = false -- true when everyone shares my team (FFA lobbies that put all players on one Team)
 
 local function isPlayer(key) return typeof(key) == "Instance" and key:IsA("Player") end
-local function modelOf(key) if isPlayer(key) then return key.Character end return key end
+-- some games don't put the avatar in Player.Character (custom/tiny/placeholder models stored elsewhere in Workspace).
+-- altModels maps a player to a Workspace model carrying their Name/DisplayName; used only when Character is missing/empty.
+local altModels = {}
+local function validModel(c)
+    return c and c.Parent and (c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Head") or c:IsA("Model") and c.PrimaryPart) and true or false
+end
+local function modelOf(key)
+    if not isPlayer(key) then return key end
+    local c = key.Character
+    if validModel(c) then return c end
+    local a = altModels[key]
+    if a and a.Parent then return a end
+    return c
+end
 local function nameOf(key)
     if isPlayer(key) then return (key.DisplayName ~= "" and key.DisplayName) or key.Name end
     return key.Name
@@ -624,6 +637,77 @@ local function renderRadar(candidates)
         o.radarDot.Color = colorOf(cdt.plr)
     end
     for plr, o in pairs(objs) do if not seen[plr] then o.radarDot.Visible = false end end
+end
+
+-- finds the stand-in model for players whose Character is missing/empty: any Model named after the player,
+-- up to two levels under Workspace (covers Workspace/<name> and Workspace/<folder>/<name>).
+task.spawn(function()
+    while alive do
+        local need = false
+        local byName = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP then
+                byName[p.Name] = p; byName[p.DisplayName] = p
+                if not validModel(p.Character) and not (altModels[p] and altModels[p].Parent) then need = true end
+            end
+        end
+        if need then
+            local function check(m)
+                local p = byName[m.Name]
+                if p and m:IsA("Model") and m ~= LP.Character and not validModel(p.Character) then altModels[p] = m end
+            end
+            pcall(function()
+                for _, ch in ipairs(Workspace:GetChildren()) do
+                    check(ch)
+                    if ch:IsA("Folder") or (ch:IsA("Model") and not ch:FindFirstChildWhichIsA("BasePart")) then
+                        for _, g in ipairs(ch:GetChildren()) do check(g) end
+                    end
+                end
+            end)
+        end
+        task.wait(1.5)
+    end
+end)
+
+-- one-shot diagnostics: prints + copies to clipboard what the script can actually see in the current game
+local function dumpDebug()
+    local out = {}
+    local function P(...) local t = {}; for i = 1, select("#", ...) do t[i] = tostring((select(i, ...))) end; out[#out + 1] = table.concat(t, " ") end
+    P("place", game.PlaceId, "job", game.JobId ~= "" and "ok" or "none")
+    P("drawing", HAS_DRAWING, "mousemoverel", mousemoverel ~= nil, "mouse1click", mouse1click ~= nil, "gethui", gethui ~= nil)
+    P("camera", Cam.CameraType.Name, "fov", Cam.FieldOfView, "mouseBehavior", UIS.MouseBehavior.Name, "ffa", ffa)
+    P("localChar", LP.Character and LP.Character:GetFullName() or "nil", "team", teamOf(LP))
+    local nT = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP then
+            local c = p.Character
+            local m = modelOf(p)
+            local c2, hum, root, hp, mx = charOf(p)
+            P("player", p.Name, "| Character:", c and c:GetFullName() or "nil", "| used:", m and m:GetFullName() or "nil",
+              "| root:", root and root.Name or "nil", "| hum:", hum ~= nil, "| hp:", hp, "| team:", teamOf(p), "| teammate:", isTeammate(p),
+              "| alt:", altModels[p] ~= nil, "| inObjs:", objs[p] ~= nil)
+            nT = nT + 1
+        end
+    end
+    P("other players:", nT)
+    local n = 0
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("Humanoid") and not Players:GetPlayerFromCharacter(d.Parent) then
+            n = n + 1
+            if n <= 15 then P("humanoid-model (non-player):", d.Parent and d.Parent:GetFullName()) end
+        end
+        if n > 200 then break end
+    end
+    P("non-player humanoid models:", n)
+    local k = 0
+    for _, ch in ipairs(Workspace:GetChildren()) do
+        k = k + 1
+        if k <= 40 then P("workspace child:", ch.ClassName, ch.Name, #ch:GetChildren()) end
+    end
+    local txt = table.concat(out, "\n")
+    print("[Lil Cheat] ---- debug ----\n" .. txt)
+    if setclipboard then pcall(setclipboard, txt) end
+    return txt
 end
 
 -- ------------------------------------------------------------ NPC / bot targets (toggle in World tab)
@@ -2014,6 +2098,7 @@ local function unload()
 end
 sectionLabel(pConfig, "PERSISTENCE")
 toggle(pConfig, "Auto-save on change", "autoSave")
+button(pConfig, "Dump debug info (console + clipboard)", function() pcall(dumpDebug); toast("debug printed / copied") end)
 button(pConfig, "Save config", save); button(pConfig, "Load config", load); button(pConfig, "Unload", unload, true)
 env.__RS_UNLOAD = unload
 
