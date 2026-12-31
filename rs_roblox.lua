@@ -1,10 +1,14 @@
--- rs_roblox.lua | Lil Cheat - ESP + aimbot, executor script (needs Drawing API; mousemoverel optional)
--- INSERT = menu. everything off by default except ESP. re-executing unloads the old copy first.
+-- rs_roblox.lua v2 | Lil Cheat - ESP + aimbot + triggerbot, executor script (Drawing API recommended, not required)
+-- INSERT or RightShift = menu. everything off by default except ESP/radar. re-executing unloads the old copy first.
+-- v2: works on any rig/game -- no-Humanoid characters, custom health, attribute teams, FFA auto-detect, NPC/bot mode,
+--     Highlight chams fallback (no Drawing needed), transparent-wall-aware vis check, exact ray triggerbot.
 -- w2s: Camera:WorldToViewportPoint (origin top-left, Y already screen-space)
 -- ban risk: Byfron/Hyperion + per-game anticheats. use an alt account.
 
 local env = (getgenv and getgenv()) or _G
 if env.__RS_UNLOAD then pcall(env.__RS_UNLOAD) end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players   = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -14,13 +18,36 @@ local Workspace = game:GetService("Workspace")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
-local LP        = Players.LocalPlayer
-local Cam       = Workspace.CurrentCamera
+local LP = Players.LocalPlayer
+while not LP do task.wait(0.1); LP = Players.LocalPlayer end
+local Cam = Workspace.CurrentCamera
+while not Cam do task.wait(0.1); Cam = Workspace.CurrentCamera end
 
-assert(Drawing and Drawing.new, "executor has no Drawing API")
+-- Drawing shim: if the executor has no Drawing API the script still loads (aimbot/trigger/chams keep working),
+-- every Drawing object becomes an inert table instead of the old hard assert.
+local HAS_DRAWING = type(Drawing) == "table" and type(Drawing.new) == "function"
+local function newDraw(cls)
+    if HAS_DRAWING then
+        local ok, d = pcall(Drawing.new, cls)
+        if ok and d then return d end
+    end
+    return { Visible = false, Remove = function() end }
+end
+
+-- where the menu / highlights live: gethui > CoreGui > PlayerGui (CoreGui access errors on some executors)
+local function pickGuiParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    local okCore = pcall(function() return game:GetService("CoreGui"):GetChildren() end)
+    if okCore then return game:GetService("CoreGui") end
+    return LP:WaitForChild("PlayerGui")
+end
+local guiParent = pickGuiParent()
 
 -- ------------------------------------------------------------ config
-local PARTS = { "Head", "HumanoidRootPart", "Random" }
+local PARTS = { "Head", "HumanoidRootPart", "Random", "Nearest" } -- Nearest = part closest to the cursor (appended so old saved configs keep their index)
 -- covers both R15 and R6 (and the hybrid rigs some games ship) so the random hitbox and
 -- the stick-figure rig work regardless of which skeleton the game uses
 local RANDOM_POOL = {
@@ -36,9 +63,12 @@ local cfg = {
     teamCheck = true, maxDist = 2000, classicColors = true, espRate = 60, maxTargets = 0,
     boxStyleIdx = 1, boneColorIdx = 1, jointDots = true, boneGlow = true, distFade = true, headScanner = true,
     offscreenArrows = true, radar = true,
+    chams = not HAS_DRAWING, -- Highlight-based ESP, works without Drawing
+    -- targets
+    npcs = false, autoFfa = true,
     -- aimbot
     aim = false, aimHold = true, fov = 120, smooth = 0.30, partIdx = 1, visCheck = true, showFov = true,
-    hitChance = 100, curveIdx = 1, aimKeyIdx = 1,
+    hitChance = 100, curveIdx = 1, aimKeyIdx = 1, priorityIdx = 1,
     predict = false, predictTime = 0.12,
     -- triggerbot
     trigger = false, triggerScope = true, triggerReact = 80, triggerFov = 6,
@@ -47,6 +77,7 @@ local cfg = {
     autoSave = true, autoSkin = false,
 }
 local CURVES = { "Linear", "Ease out", "Ease in" } -- shapes the smoothing factor applied in aimAt()
+local PRIORITIES = { "Crosshair", "Distance", "Health" } -- which in-FOV target wins
 local BOX_STYLES = { "Full", "Corners" } -- corner brackets are the modern "tactical" look
 local BONE_COLORS = { "Solid", "Health", "Rainbow" } -- how the skeleton rig is colored
 local CFG_FILE = "rs_roblox.json"
@@ -55,6 +86,8 @@ local AIM_KEYS = { "Right Mouse", "Left Mouse", "Left Shift", "Left Ctrl", "Mous
 
 local conns, objs, alive = {}, {}, true
 local function conn(c) conns[#conns + 1] = c; return c end
+local menuOpen = false -- forward-declared: aim/trigger/rapid ignore input while the menu is up
+
 
 -- ------------------------------------------------------------ game detection (gates the Skins tab to Rivals only)
 -- checked by the live place name instead of a hardcoded PlaceId, so it keeps working if Rivals ever moves places.
@@ -97,35 +130,134 @@ local lockedPlr = nil -- current aimbot sticky target; ESP reads this to draw th
 local save, load -- forward-declared: defined near the Config page, called from every control's change handler
 
 -- ------------------------------------------------------------ helpers
-local function isTeammate(plr)
-    return cfg.teamCheck and plr.Team ~= nil and plr.Team == LP.Team
+-- a "key" is whatever identifies one target in objs: a Player, or (NPC mode) the NPC's Model.
+local npcSet = {}
+local ffa = false -- true when everyone shares my team (FFA lobbies that put all players on one Team)
+
+local function isPlayer(key) return typeof(key) == "Instance" and key:IsA("Player") end
+local function modelOf(key) if isPlayer(key) then return key.Character end return key end
+local function nameOf(key)
+    if isPlayer(key) then return (key.DisplayName ~= "" and key.DisplayName) or key.Name end
+    return key.Name
 end
-local function charOf(plr)
-    local c = plr.Character
-    if not c then return end
+local function idOf(key) if isPlayer(key) then return key.UserId end return #key.Name + 3 end
+
+-- root part: HumanoidRootPart -> PrimaryPart -> torso/head -> any BasePart. custom rigs without an HRP still work.
+local ROOT_NAMES = { "Torso", "UpperTorso", "LowerTorso", "Head" }
+local function rootOf(c)
+    local r = c:FindFirstChild("HumanoidRootPart")
+    if r and r:IsA("BasePart") then return r end
+    if c:IsA("Model") and c.PrimaryPart then return c.PrimaryPart end
+    for _, n in ipairs(ROOT_NAMES) do
+        local p = c:FindFirstChild(n)
+        if p and p:IsA("BasePart") then return p end
+    end
+    return c:FindFirstChildWhichIsA("BasePart")
+end
+
+-- health: Humanoid if present, else Health/HP attribute or NumberValue, else "alive, 100/100"
+local HEALTH_NAMES = { "Health", "health", "HP", "hp", "CurrentHealth" }
+local function readHealth(c, hum)
+    if hum then
+        local mx = hum.MaxHealth
+        return hum.Health, (mx and mx > 0) and mx or 100
+    end
+    for _, n in ipairs(HEALTH_NAMES) do
+        local a = c:GetAttribute(n)
+        if type(a) ~= "number" then
+            local v = c:FindFirstChild(n)
+            if v and (v:IsA("NumberValue") or v:IsA("IntValue")) then a = v.Value end
+        end
+        if type(a) == "number" then
+            local m = c:GetAttribute("MaxHealth") or c:GetAttribute("maxHealth")
+            return a, (type(m) == "number" and m > 0) and m or math.max(a, 100)
+        end
+    end
+    return 100, 100
+end
+
+-- returns char, humanoid (may be nil), root, hp, maxhp -- or nothing if the target is dead/absent
+local function charOf(key)
+    local c = modelOf(key)
+    if not c or not c.Parent then return end
     local hum = c:FindFirstChildOfClass("Humanoid")
-    local root = c:FindFirstChild("HumanoidRootPart")
-    if hum and root and hum.Health > 0 then return c, hum, root end
+    local root = rootOf(c)
+    if not root then return end
+    local hp, mx = readHealth(c, hum)
+    if hp <= 0 then return end
+    return c, hum, root, hp, mx
 end
+
+-- teams: Team object first, then Team/TeamName attribute on the player or on its character
+-- (lots of games skip Roblox Teams and keep a custom attribute)
+local function teamOf(key)
+    if not isPlayer(key) then return nil end
+    if key.Team then return key.Team end
+    local a = key:GetAttribute("Team") or key:GetAttribute("TeamName") or key:GetAttribute("team")
+    if a ~= nil then return a end
+    local c = key.Character
+    if c then
+        a = c:GetAttribute("Team") or c:GetAttribute("team")
+        if a ~= nil then return a end
+    end
+    return nil
+end
+local function isTeammate(key)
+    if not cfg.teamCheck or ffa then return false end
+    if not isPlayer(key) then return false end
+    local t = teamOf(key)
+    return t ~= nil and t == teamOf(LP)
+end
+-- FFA auto-detect: if every other player is on my team, the team check would hide the whole server -> ignore it.
+task.spawn(function()
+    while alive do
+        local others, same = 0, 0
+        local mine = teamOf(LP)
+        if cfg.autoFfa and mine ~= nil then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP then
+                    others = others + 1
+                    if teamOf(p) == mine then same = same + 1 end
+                end
+            end
+        end
+        ffa = cfg.autoFfa and others >= 1 and same == others
+        task.wait(1)
+    end
+end)
+
+local function colorOf(key)
+    if cfg.classicColors then return Color3.fromRGB(255, 20, 20) end
+    if isPlayer(key) and key.Team then return key.TeamColor.Color end
+    return Color3.fromRGB(255, 60, 60)
+end
+
 local function w2s(pos)
     local v, on = Cam:WorldToViewportPoint(pos)
     return Vector2.new(v.X, v.Y), on and v.Z > 0, v.Z
 end
 
+-- real model bounds (big NPCs, odd rigs, different avatar scales) instead of a fixed +-3 studs around the root
+local function bounds(c, root)
+    local ok, cf, size = pcall(c.GetBoundingBox, c)
+    if ok and cf and size and size.Y > 0.5 and size.Y < 60 then return cf, size end
+    return root.CFrame, Vector3.new(4, 6.2, 2)
+end
+
 -- ------------------------------------------------------------ esp
 local function newObj()
     local o = {
-        box     = Drawing.new("Square"),
-        outline = Drawing.new("Square"),
-        name    = Drawing.new("Text"),
-        hpBg    = Drawing.new("Line"),
-        hp      = Drawing.new("Line"),
-        tracer  = Drawing.new("Line"),
-        headDot = Drawing.new("Circle"),
-        headRing = Drawing.new("Circle"), -- outer pulsing "scanner" ring around the head dot
-        lockBox = Drawing.new("Square"),
-        arrow   = Drawing.new("Triangle"), -- off-screen direction indicator at the edge of the viewport
-        radarDot = Drawing.new("Circle"),  -- this player's dot on the radar overlay
+        box     = newDraw("Square"),
+        outline = newDraw("Square"),
+        name    = newDraw("Text"),
+        hpBg    = newDraw("Line"),
+        hp      = newDraw("Line"),
+        tracer  = newDraw("Line"),
+        headDot = newDraw("Circle"),
+        headRing = newDraw("Circle"), -- outer pulsing "scanner" ring around the head dot
+        lockBox = newDraw("Square"),
+        arrow   = newDraw("Triangle"), -- off-screen direction indicator at the edge of the viewport
+        radarDot = newDraw("Circle"),  -- this player's dot on the radar overlay
         bones   = {}, -- Line objects, built lazily per-character in renderEsp (the colored rig lines)
         boneGlow = {}, -- a darker, thicker copy drawn behind each bone line for an outlined/modern look
         joints  = {}, -- small filled circles at each distinct joint position
@@ -162,10 +294,8 @@ local function kill(o)
     for _, l in ipairs(o.corners) do pcall(function() l:Remove() end) end
 end
 
--- simple stick-figure rig: head -> root, root -> each hand, root -> each foot.
--- works on R15 (named parts exist) and silently skips limbs an R6/custom rig doesn't have.
--- a real joint chain (head-torso-limb segments), not a star from the root — that's what was
--- making it look wrong. Falls back to R6's flat chain when the R15 parts aren't there.
+-- simple stick-figure rig: a real joint chain (head-torso-limb segments).
+-- works on R15 (named parts exist), falls back to R6's flat chain, silently skips limbs a custom rig doesn't have.
 local RIG_LINKS = {
     { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },                                   -- R15 spine
     { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
@@ -176,11 +306,11 @@ local RIG_LINKS = {
     { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
 }
 local function getBoneLines(o, n)
-    while #o.bones < n do local l = Drawing.new("Line"); l.Thickness = 2; o.bones[#o.bones + 1] = l end
+    while #o.bones < n do local l = newDraw("Line"); l.Thickness = 2; l.Visible = false; o.bones[#o.bones + 1] = l end
     return o.bones
 end
 local function getBoneGlow(o, n)
-    while #o.boneGlow < n do local l = Drawing.new("Line"); l.Thickness = 4; l.Color = Color3.new(0.02, 0.02, 0.02); o.boneGlow[#o.boneGlow + 1] = l end
+    while #o.boneGlow < n do local l = newDraw("Line"); l.Thickness = 4; l.Visible = false; l.Color = Color3.new(0.02, 0.02, 0.02); o.boneGlow[#o.boneGlow + 1] = l end
     return o.boneGlow
 end
 -- every distinct part name that appears in RIG_LINKS, in a stable order -- one joint dot per entry
@@ -195,13 +325,13 @@ do
 end
 local function getJointDots(o)
     while #o.joints < #JOINT_PARTS do
-        local c = Drawing.new("Circle"); c.Filled = true; c.NumSides = 10; c.Color = Color3.fromRGB(40, 220, 90)
+        local c = newDraw("Circle"); c.Filled = true; c.NumSides = 10; c.Visible = false; c.Color = Color3.fromRGB(40, 220, 90)
         o.joints[#o.joints + 1] = c
     end
     return o.joints
 end
 local function getCornerLines(o)
-    while #o.corners < 8 do local l = Drawing.new("Line"); l.Thickness = 2; o.corners[#o.corners + 1] = l end
+    while #o.corners < 8 do local l = newDraw("Line"); l.Thickness = 2; l.Visible = false; o.corners[#o.corners + 1] = l end
     return o.corners
 end
 -- a cheap continuous hue cycle, shared across every ESP'd player, so "Rainbow" bone color sweeps in sync
@@ -209,29 +339,32 @@ local function rainbowColor(now, offset)
     return Color3.fromHSV(((now * 0.15) + (offset or 0)) % 1, 0.85, 1)
 end
 
-local function addPlayer(plr)
-    if plr == LP or objs[plr] then return end
-    objs[plr] = newObj()
+local function addPlayer(key)
+    if key == LP or objs[key] then return end
+    objs[key] = newObj()
 end
-local function removePlayer(plr)
-    if objs[plr] then kill(objs[plr]); objs[plr] = nil end
+local function removePlayer(key)
+    if objs[key] then kill(objs[key]); objs[key] = nil end
 end
 
 local function renderEsp(plr, o)
     if not cfg.esp then return hide(o) end
-    local c, hum, root = charOf(plr)
+    local c, hum, root, hp, maxhp = charOf(plr)
     if not c or isTeammate(plr) then return hide(o) end
     local dist = (Cam.CFrame.Position - root.Position).Magnitude
     if dist > cfg.maxDist then return hide(o) end
-    local top, onTop = w2s(root.Position + Vector3.new(0, 3, 0))
-    local bot, onBot = w2s(root.Position - Vector3.new(0, 3.2, 0))
+    local bcf, bsize = bounds(c, root)
+    local halfH = bsize.Y / 2
+    local top, onTop = w2s(bcf.Position + Vector3.new(0, halfH, 0))
+    local bot, onBot = w2s(bcf.Position - Vector3.new(0, halfH, 0))
     if not (onTop or onBot) then return hide(o) end
 
     local now = os.clock()
     local h = math.abs(bot.Y - top.Y)
-    local w = h / 1.8
-    local x, y = top.X - w / 2, top.Y
-    local col = cfg.classicColors and Color3.fromRGB(255, 20, 20) or (plr.Team and plr.TeamColor.Color) or Color3.fromRGB(255, 60, 60)
+    local ratio = math.clamp(math.max(bsize.X, bsize.Z) * 0.8 / math.max(bsize.Y, 0.1), 0.4, 1.3)
+    local w = h * ratio
+    local x, y = top.X - w / 2, math.min(top.Y, bot.Y)
+    local col = colorOf(plr)
 
     -- distance fade: further targets draw thinner/dimmer instead of popping at full strength same as someone right next to you
     local fadeT = cfg.distFade and math.clamp(dist / cfg.maxDist, 0, 1) * 0.6 or 0
@@ -263,12 +396,12 @@ local function renderEsp(plr, o)
     end
 
     o.name.Visible = cfg.name or cfg.dist
-    local label = (cfg.name and plr.DisplayName or "") .. ((cfg.name and cfg.dist) and " " or "") ..
+    local label = (cfg.name and nameOf(plr) or "") .. ((cfg.name and cfg.dist) and " " or "") ..
                   (cfg.dist and ("[" .. math.floor(dist) .. "]") or "")
     o.name.Text = label
     o.name.Position = Vector2.new(top.X, y - 16)
 
-    local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    local frac = math.clamp(hp / math.max(maxhp, 1), 0, 1)
     o.hpBg.Visible = cfg.health; o.hp.Visible = cfg.health
     o.hpBg.From = Vector2.new(x - 5, y + h); o.hpBg.To = Vector2.new(x - 5, y)
     o.hp.From = Vector2.new(x - 5, y + h); o.hp.To = Vector2.new(x - 5, y + h - h * frac)
@@ -276,7 +409,7 @@ local function renderEsp(plr, o)
 
     o.tracer.Visible = cfg.tracers
     o.tracer.From = Vector2.new(Cam.ViewportSize.X / 2, Cam.ViewportSize.Y)
-    o.tracer.To = Vector2.new(top.X, bot.Y); o.tracer.Color = col
+    o.tracer.To = Vector2.new(top.X, math.max(top.Y, bot.Y)); o.tracer.Color = col
 
     -- yellow outline on whoever the aimbot is currently locked onto
     o.lockBox.Visible = cfg.aim and lockedPlr == plr
@@ -297,15 +430,15 @@ local function renderEsp(plr, o)
     local mode = BONE_COLORS[cfg.boneColorIdx]
     local skelCol
     if mode == "Health" then
-        local frac2 = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-        skelCol = Color3.fromRGB(255 * (1 - frac2), 255 * frac2, 40)
+        skelCol = Color3.fromRGB(255 * (1 - frac), 255 * frac, 40)
     elseif mode == "Rainbow" then
-        skelCol = rainbowColor(now, (plr.UserId % 10) * 0.1)
+        skelCol = rainbowColor(now, (idOf(plr) % 10) * 0.1)
     else
         skelCol = Color3.fromRGB(40, 220, 90)
     end
 
     local headPart = c:FindFirstChild("Head")
+    if headPart and not headPart:IsA("BasePart") then headPart = nil end
     o.headDot.Visible = headPart ~= nil
     o.headRing.Visible = false
     if o.headDot.Visible then
@@ -318,7 +451,7 @@ local function renderEsp(plr, o)
             -- calc (no tween object needed since Drawing isn't tweenable), reads as "actively tracked"
             if cfg.headScanner then
                 o.headRing.Visible = true
-                local pulse = (math.sin(now * 2.4 + (plr.UserId % 7)) + 1) / 2 -- 0..1
+                local pulse = (math.sin(now * 2.4 + (idOf(plr) % 7)) + 1) / 2 -- 0..1
                 o.headRing.Position = hs; o.headRing.Radius = w * 0.35 + 3 + pulse * 4
                 o.headRing.Color = Color3.fromRGB(80, 160, 255)
                 o.headRing.Transparency = (1 - fadeT) * (0.25 + pulse * 0.5)
@@ -333,7 +466,7 @@ local function renderEsp(plr, o)
     for i, link in ipairs(RIG_LINKS) do
         local l, g = bones[i], glow[i]
         local p1, p2 = c:FindFirstChild(link[1]), c:FindFirstChild(link[2])
-        if p1 and p2 then
+        if p1 and p2 and p1:IsA("BasePart") and p2:IsA("BasePart") then
             local s1, on1 = w2s(p1.Position); local s2, on2 = w2s(p2.Position)
             if on1 and on2 then
                 l.Visible = true; l.From = s1; l.To = s2; l.Color = skelCol; l.Transparency = 1 - fadeT
@@ -349,7 +482,7 @@ local function renderEsp(plr, o)
         for i, partName in ipairs(JOINT_PARTS) do
             local dot = joints[i]
             local p = c:FindFirstChild(partName)
-            if p then
+            if p and p:IsA("BasePart") then
                 local s, on = w2s(p.Position)
                 if on then
                     dot.Visible = true; dot.Position = s; dot.Radius = 2.3; dot.Color = skelCol; dot.Transparency = 1 - fadeT
@@ -360,6 +493,47 @@ local function renderEsp(plr, o)
         for _, dot in ipairs(getJointDots(o)) do dot.Visible = false end
     end
 end
+
+-- ------------------------------------------------------------ chams (Highlight) -- works even with no Drawing API
+local chams = {}
+local function renderChams(candidates)
+    if not cfg.chams then
+        for _, hl in pairs(chams) do hl.Enabled = false end
+        return
+    end
+    local seen, n = {}, 0
+    for _, cdt in ipairs(candidates) do
+        if n >= 30 then break end -- the engine only renders ~31 Highlights at once
+        n = n + 1
+        local k = cdt.plr
+        local hl = chams[k]
+        if not hl or not hl.Parent then
+            local ok, made = pcall(Instance.new, "Highlight")
+            if ok and made then
+                hl = made
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.FillTransparency = 0.6; hl.OutlineTransparency = 0
+                hl.OutlineColor = Color3.new(1, 1, 1)
+                hl.Parent = guiParent
+                chams[k] = hl
+            end
+        end
+        if hl then
+            hl.Adornee = cdt.c
+            hl.FillColor = colorOf(k)
+            hl.Enabled = true
+            seen[k] = true
+        end
+    end
+    for k, hl in pairs(chams) do
+        if not objs[k] then pcall(function() hl:Destroy() end); chams[k] = nil
+        elseif not seen[k] then hl.Enabled = false end
+    end
+end
+conn({ Disconnect = function()
+    for _, hl in pairs(chams) do pcall(function() hl:Destroy() end) end
+    chams = {}
+end })
 
 -- ------------------------------------------------------------ off-screen arrows + radar
 -- off-screen arrows reuse the same throttled candidate list the ESP loop builds (see the main
@@ -393,7 +567,7 @@ local function renderOffscreenArrows(candidates)
             o.arrow.PointA = tip
             o.arrow.PointB = tip - dir * 14 + perp * 7
             o.arrow.PointC = tip - dir * 14 - perp * 7
-            o.arrow.Color = cfg.classicColors and Color3.fromRGB(255, 20, 20) or Color3.fromRGB(255, 60, 60)
+            o.arrow.Color = colorOf(cdt.plr)
         end
     end
     for plr, o in pairs(objs) do if not seen[plr] then o.arrow.Visible = false end end
@@ -402,14 +576,15 @@ end
 -- fixed radar overlay, bottom-left of the screen, heading-locked (your facing direction is always "up")
 -- so you can read it at a glance without translating world directions in your head
 local RADAR_RADIUS = 65
-local radarBg = Drawing.new("Circle")
+local radarBg = newDraw("Circle")
 radarBg.Filled = true; radarBg.NumSides = 48; radarBg.Color = Color3.fromRGB(8, 9, 13); radarBg.Transparency = 0.45
-local radarBorder = Drawing.new("Circle")
+local radarBorder = newDraw("Circle")
 radarBorder.Filled = false; radarBorder.NumSides = 48; radarBorder.Thickness = 1.5; radarBorder.Color = Color3.fromRGB(80, 160, 255)
-local radarFwd = Drawing.new("Line")
+local radarFwd = newDraw("Line")
 radarFwd.Thickness = 2; radarFwd.Color = Color3.fromRGB(80, 160, 255)
-local radarCenterDot = Drawing.new("Circle")
+local radarCenterDot = newDraw("Circle")
 radarCenterDot.Filled = true; radarCenterDot.NumSides = 8; radarCenterDot.Radius = 3; radarCenterDot.Color = Color3.new(1, 1, 1)
+radarBg.Visible = false; radarBorder.Visible = false; radarFwd.Visible = false; radarCenterDot.Visible = false
 
 local function renderRadar(candidates)
     local on = cfg.radar
@@ -429,7 +604,7 @@ local function renderRadar(candidates)
     local yaw = math.atan2(look.X, look.Z)
     local cosY, sinY = math.cos(-yaw), math.sin(-yaw)
     local lpChar = LP.Character
-    local lpRoot = lpChar and lpChar:FindFirstChild("HumanoidRootPart")
+    local lpRoot = lpChar and rootOf(lpChar)
     local origin = (lpRoot and lpRoot.Position) or Cam.CFrame.Position
     local scale = RADAR_RADIUS / math.max(cfg.maxDist, 1)
 
@@ -446,23 +621,71 @@ local function renderRadar(candidates)
         o.radarDot.Visible = true
         o.radarDot.Position = center + Vector2.new(off.X, -off.Y)
         o.radarDot.Radius = 3
-        o.radarDot.Color = cfg.classicColors and Color3.fromRGB(255, 20, 20) or Color3.fromRGB(255, 60, 60)
+        o.radarDot.Color = colorOf(cdt.plr)
     end
     for plr, o in pairs(objs) do if not seen[plr] then o.radarDot.Visible = false end end
 end
 
+-- ------------------------------------------------------------ NPC / bot targets (toggle in World tab)
+-- any Model with a Humanoid that isn't a player's character becomes a target. scanned once when the toggle
+-- goes on, then kept current through DescendantAdded (no per-frame GetDescendants on big maps).
+local function considerNpc(hum)
+    if not cfg.npcs or not hum.Parent then return end
+    local m = hum.Parent
+    if not m:IsA("Model") or npcSet[m] or m == LP.Character then return end
+    if Players:GetPlayerFromCharacter(m) then return end
+    npcSet[m] = true
+    addPlayer(m)
+end
+local function dropNpc(m) npcSet[m] = nil; removePlayer(m) end
+local function scanNpcs()
+    local n = 0
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("Humanoid") then pcall(considerNpc, d) end
+        n = n + 1
+        if n % 4000 == 0 then task.wait() end
+    end
+end
+conn(Workspace.DescendantAdded:Connect(function(d)
+    if cfg.npcs and d:IsA("Humanoid") then task.defer(function() pcall(considerNpc, d) end) end
+end))
+task.spawn(function()
+    local wasOn = false
+    while alive do
+        if cfg.npcs and not wasOn then wasOn = true; pcall(scanNpcs)
+        elseif not cfg.npcs and wasOn then wasOn = false; for m in pairs(npcSet) do dropNpc(m) end end
+        for m in pairs(npcSet) do if not m:IsDescendantOf(Workspace) then dropNpc(m) end end
+        task.wait(2)
+    end
+end)
+
 -- ------------------------------------------------------------ aimbot
-local fovCircle = Drawing.new("Circle")
-fovCircle.NumSides = 64; fovCircle.Thickness = 1; fovCircle.Color = Color3.new(1, 1, 1); fovCircle.Filled = false
+local fovCircle = newDraw("Circle")
+fovCircle.NumSides = 64; fovCircle.Thickness = 1; fovCircle.Color = Color3.new(1, 1, 1); fovCircle.Filled = false; fovCircle.Visible = false
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
 
+-- line of sight that skips see-through junk: invisible/non-collidable parts (triggers, hitboxes, glass-like decor)
+-- no longer count as "wall" -- that was making the vis check report everyone hidden in a lot of games.
 local function visible(targetPart, targetChar)
-    rayParams.FilterDescendantsInstances = { LP.Character, Cam }
     local origin = Cam.CFrame.Position
-    local hit = Workspace:Raycast(origin, targetPart.Position - origin, rayParams)
-    return hit == nil or hit.Instance:IsDescendantOf(targetChar)
+    local dir = targetPart.Position - origin
+    local ignore = { LP.Character, Cam }
+    for _ = 1, 6 do
+        rayParams.FilterDescendantsInstances = ignore
+        local hit = Workspace:Raycast(origin, dir, rayParams)
+        if not hit then return true end
+        local inst = hit.Instance
+        if inst:IsDescendantOf(targetChar) then return true end
+        if inst.Transparency >= 0.85 or not inst.CanCollide then
+            ignore[#ignore + 1] = inst
+        else
+            return false
+        end
+    end
+    return false
 end
 
 local function aimHeld()
@@ -477,51 +700,75 @@ local function aimHeld()
     return false
 end
 
--- velocity-led aim: predicts where a moving target will be `predictTime` seconds from now,
--- using their root part's current velocity, instead of always aiming at where they are right now.
+-- velocity-led aim. uses the part's own AssemblyLinearVelocity; some games move characters by CFrame/teleport
+-- (velocity reads ~0), so it falls back to a smoothed position delta measured frame to frame.
+local velTrack = setmetatable({}, { __mode = "k" })
 local function getVelocity(part)
-    local root = part.Parent and part.Parent:FindFirstChild("HumanoidRootPart")
-    local ok, v = pcall(function() return root and root.AssemblyLinearVelocity end)
-    return (ok and v) or Vector3.new()
+    local okV, v = pcall(function() return part.AssemblyLinearVelocity end)
+    if okV and v and v.Magnitude > 0.5 then return v end
+    local now, pos = os.clock(), part.Position
+    local t = velTrack[part]
+    if t and now - t.t > 0 and now - t.t < 0.3 then
+        local est = (pos - t.p) / (now - t.t)
+        t.v = t.v:Lerp(est, 0.35)
+        t.p, t.t = pos, now
+        return t.v
+    end
+    velTrack[part] = { p = pos, t = now, v = Vector3.new() }
+    return Vector3.new()
 end
 local function predictedPos(part)
     if not cfg.predict then return part.Position end
     return part.Position + getVelocity(part) * cfg.predictTime
 end
 
--- resolves cfg.partIdx (Head / HumanoidRootPart / Random) to an actual part on a character.
--- "Random" re-rolls on every call, so during a hold it can jump target point shot to shot.
--- FIX: "Random" used to re-roll a new limb on every single call (several times per frame), so the
--- aim point teleported between head/hands/feet constantly -- that's the "se buguea todo" jitter.
--- Now it picks one random part per character and sticks to it for that character's whole life
--- (weak-keyed so it cleans itself up on respawn/death instead of leaking memory).
+-- resolves cfg.partIdx (Head / HumanoidRootPart / Random / Nearest) to an actual part on a character.
+-- "Random" picks one random part per character and sticks to it for that character's life (weak-keyed).
+-- "Nearest" re-picks every frame: whichever hitbox is closest to the cursor right now.
 local randomPick = setmetatable({}, { __mode = "k" })
-local function resolvePart(c)
+local function resolvePart(c, mouse)
     local sel = PARTS[cfg.partIdx]
+    local root = rootOf(c)
     if sel == "Random" then
         local picked = randomPick[c]
         if not picked or not picked.Parent then
             local pool = {}
-            for _, n in ipairs(RANDOM_POOL) do local p = c:FindFirstChild(n); if p then pool[#pool + 1] = p end end
-            picked = (#pool > 0) and pool[math.random(1, #pool)] or c:FindFirstChild("HumanoidRootPart")
+            for _, n in ipairs(RANDOM_POOL) do local p = c:FindFirstChild(n); if p and p:IsA("BasePart") then pool[#pool + 1] = p end end
+            picked = (#pool > 0) and pool[math.random(1, #pool)] or root
             randomPick[c] = picked
         end
         return picked
+    elseif sel == "Nearest" then
+        mouse = mouse or UIS:GetMouseLocation()
+        local bestP, bestD
+        for _, n in ipairs(RANDOM_POOL) do
+            local p = c:FindFirstChild(n)
+            if p and p:IsA("BasePart") then
+                local sp, on = w2s(p.Position)
+                if on then
+                    local d = (sp - mouse).Magnitude
+                    if not bestD or d < bestD then bestP, bestD = p, d end
+                end
+            end
+        end
+        return bestP or root
+    elseif sel == "Head" then
+        local hd = c:FindFirstChild("Head")
+        return (hd and hd:IsA("BasePart")) and hd or root
     end
-    return c:FindFirstChild(sel) or c:FindFirstChild("HumanoidRootPart")
+    return root
 end
 
--- sticky target: once locked, keep following the same player (re-resolving their current
--- part every frame) instead of jumping to whichever player is nearest the crosshair this
--- instant — that jumpiness was making the aim look twitchy. Drops the lock once the player
--- leaves FOV, dies, or goes invisible.
+-- sticky target: once locked, keep following the same target (re-resolving their current
+-- part every frame) instead of jumping to whichever is nearest the crosshair this instant.
+-- Drops the lock once the target leaves FOV, dies, or goes behind a wall.
 local function getTarget()
     local mouse = UIS:GetMouseLocation()
 
     if lockedPlr then
-        if lockedPlr.Parent and not isTeammate(lockedPlr) then
+        if objs[lockedPlr] and not isTeammate(lockedPlr) then
             local c = charOf(lockedPlr)
-            local part = c and resolvePart(c)
+            local part = c and resolvePart(c, mouse)
             if part then
                 local sp, on = w2s(part.Position)
                 if on and (sp - mouse).Magnitude <= cfg.fov * 1.4 and (not cfg.visCheck or visible(part, c)) then
@@ -532,23 +779,29 @@ local function getTarget()
         lockedPlr = nil
     end
 
-    local best, bestD, bestPlr
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and not isTeammate(plr) then
-            local c = charOf(plr)
-            local part = c and resolvePart(c)
+    local prio = PRIORITIES[cfg.priorityIdx]
+    local best, bestScore, bestKey
+    for key in pairs(objs) do
+        if not isTeammate(key) then
+            local c, _, root, hp = charOf(key)
+            local part = c and resolvePart(c, mouse)
             if part then
                 local sp, on = w2s(part.Position)
                 if on then
                     local d = (sp - mouse).Magnitude
-                    if d <= cfg.fov and (not bestD or d < bestD) and (not cfg.visCheck or visible(part, c)) then
-                        best, bestD, bestPlr = part, d, plr
+                    if d <= cfg.fov then
+                        local score = d
+                        if prio == "Distance" then score = (Cam.CFrame.Position - root.Position).Magnitude
+                        elseif prio == "Health" then score = hp end
+                        if (not bestScore or score < bestScore) and (not cfg.visCheck or visible(part, c)) then
+                            best, bestScore, bestKey = part, score, key
+                        end
                     end
                 end
             end
         end
     end
-    lockedPlr = bestPlr
+    lockedPlr = bestKey
     return best
 end
 
@@ -561,63 +814,102 @@ local function curveShape(t)
     else return t end
 end
 
--- frame-rate independent: without the dt correction, smoothing felt different (snappier)
--- at 144fps than at 60fps for the same slider value, since mousemoverel ran more often.
+-- frame-rate independent (dt-corrected to a 60fps baseline). mousemoverel only takes whole pixels on many
+-- executors, so the fractional part is carried to the next frame -- without that, low smoothing values stalled
+-- a few pixels short of the target instead of converging.
+local mouseRem = Vector2.new()
 local function aimAt(part, dt)
     if cfg.hitChance < 100 and math.random(1, 100) > cfg.hitChance then return end -- intentional miss chance
     local shaped = curveShape(math.clamp(cfg.smooth, 0.02, 1))
     local factor = 1 - (1 - shaped) ^ (dt * 60) -- normalized to a 60fps baseline
     local aimPos = predictedPos(part)
+    local sp, on = w2s(aimPos)
+    if not on then return end
     if mousemoverel then -- works in shiftlock / first person too
-        local sp = w2s(aimPos)
         local m = UIS:GetMouseLocation()
-        mousemoverel((sp.X - m.X) * factor, (sp.Y - m.Y) * factor)
+        local dx = (sp.X - m.X) * factor + mouseRem.X
+        local dy = (sp.Y - m.Y) * factor + mouseRem.Y
+        local ix = dx >= 0 and math.floor(dx) or math.ceil(dx)
+        local iy = dy >= 0 and math.floor(dy) or math.ceil(dy)
+        mouseRem = Vector2.new(dx - ix, dy - iy)
+        if ix ~= 0 or iy ~= 0 then mousemoverel(ix, iy) end
     else
         Cam.CFrame = Cam.CFrame:Lerp(CFrame.new(Cam.CFrame.Position, aimPos), factor)
     end
 end
 
--- triggerbot: fires when an enemy is under the crosshair (small screen-space radius), independent
--- of the aimbot. reaction time is a deliberate delay so every "lock" isn't an instant click.
+-- triggerbot: fires when an enemy is under the cursor. two checks: (1) an exact raycast through the cursor,
+-- which uses the game's real hitboxes whatever the rig/scale is, and (2) the old screen-radius check on the
+-- head/root as a fallback for games whose hitboxes don't raycast. reaction time is a deliberate delay.
+local function keyFromInstance(inst)
+    local m = inst
+    for _ = 1, 10 do
+        if not m then return nil end
+        if m:IsA("Model") then
+            local p = Players:GetPlayerFromCharacter(m)
+            if p and objs[p] then return p end
+            if npcSet[m] and objs[m] then return m end
+        end
+        m = m.Parent
+    end
+end
 local triggerQueued = false
+local function canClick() return mouse1click or (mouse1press and mouse1release) end
+local function doClick()
+    if mouse1click then pcall(mouse1click)
+    else pcall(mouse1press); task.delay(0.02, function() pcall(mouse1release) end) end
+end
 local function doTriggerBot()
-    if not cfg.trigger then return end
+    if not cfg.trigger or menuOpen or triggerQueued then return end
     if cfg.triggerScope and not aimHeld() then return end
-    if not (mouse1click or (mouse1press and mouse1release)) then return end
-    if triggerQueued then return end
-    local center = Cam.ViewportSize / 2
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP and not isTeammate(plr) then
-            local c = charOf(plr)
-            local part = c and (c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart"))
-            if part then
-                local sp, on = w2s(part.Position)
-                if on and (sp - center).Magnitude <= cfg.triggerFov and (not cfg.visCheck or visible(part, c)) then
-                    triggerQueued = true
-                    task.delay(cfg.triggerReact / 1000, function()
-                        if mouse1click then pcall(mouse1click)
-                        else pcall(mouse1press); task.delay(0.02, function() pcall(mouse1release) end) end
-                        triggerQueued = false
-                    end)
-                    return
+    if not canClick() then return end
+    local mouse = UIS:GetMouseLocation()
+    local found = false
+
+    local ray = Cam:ViewportPointToRay(mouse.X, mouse.Y)
+    rayParams.FilterDescendantsInstances = { LP.Character, Cam }
+    local res = Workspace:Raycast(ray.Origin, ray.Direction * 3000, rayParams)
+    if res then
+        local k = keyFromInstance(res.Instance)
+        if k and not isTeammate(k) and charOf(k) then found = true end
+    end
+    if not found then
+        for key in pairs(objs) do
+            if not isTeammate(key) then
+                local c, _, root = charOf(key)
+                local part = c and ((c:FindFirstChild("Head") and c.Head:IsA("BasePart") and c.Head) or root)
+                if part then
+                    local sp, on = w2s(part.Position)
+                    if on and (sp - mouse).Magnitude <= cfg.triggerFov and (not cfg.visCheck or visible(part, c)) then
+                        found = true; break
+                    end
                 end
             end
         end
+    end
+    if found then
+        triggerQueued = true
+        task.delay(cfg.triggerReact / 1000, function()
+            doClick()
+            triggerQueued = false
+        end)
     end
 end
 
 -- rapid fire: auto-clicks at cfg.rapidCps while aim is held. no-op if the executor can't send clicks.
 local rapidAcc = 0
 local function doRapidFire(dt)
-    if not (cfg.rapid and cfg.aim and aimHeld()) then return end
-    if not (mouse1click or (mouse1press and mouse1release)) then return end
+    if not (cfg.rapid and cfg.aim and aimHeld()) or menuOpen then return end
+    if not canClick() then return end
     rapidAcc = rapidAcc + dt
     local interval = 1 / math.max(cfg.rapidCps, 1)
-    while rapidAcc >= interval do
+    local guard = 0
+    while rapidAcc >= interval and guard < 5 do
+        guard = guard + 1
         rapidAcc = rapidAcc - interval
-        if mouse1click then mouse1click()
-        else mouse1press(); task.delay(0.02, function() pcall(mouse1release) end) end
+        doClick()
     end
+    if guard >= 5 then rapidAcc = 0 end
 end
 
 -- ------------------------------------------------------------ loop
@@ -629,8 +921,10 @@ local lastT = os.clock()
 local espAcc = 0
 conn(RunService.RenderStepped:Connect(function()
     if not alive then return end
-    local now = os.clock(); local dt = now - lastT; lastT = now
-    Cam = Workspace.CurrentCamera
+    local now = os.clock(); local dt = math.min(now - lastT, 0.1); lastT = now
+    local newCam = Workspace.CurrentCamera
+    if not newCam then return end
+    Cam = newCam
 
     -- ESP drawing is the heaviest part of this script (WorldToViewportPoint per bone, per player, every frame).
     -- Throttling it to cfg.espRate Hz, and only drawing the closest cfg.maxTargets, keeps the look full while
@@ -639,16 +933,14 @@ conn(RunService.RenderStepped:Connect(function()
     local tick = cfg.espRate > 0 and (1 / cfg.espRate) or 0
     if espAcc >= tick then
         espAcc = 0
-        -- built once per tick and shared by ESP, the off-screen arrows and the radar -- none of those
-        -- three cost anything extra over just building this list, so it's gated by maxDist/teammate
-        -- only, not by cfg.esp, since arrows/radar are meant to work even with boxes/skeleton off
+        -- built once per tick and shared by ESP, chams, the off-screen arrows and the radar -- gated by
+        -- maxDist/teammate only, not by cfg.esp, since arrows/radar/chams work even with boxes/skeleton off
         local candidates = {}
-        for plr, o in pairs(objs) do
-            local c = charOf(plr)
-            local root = c and c:FindFirstChild("HumanoidRootPart")
-            if root and not isTeammate(plr) then
+        for key, o in pairs(objs) do
+            local c, _, root = charOf(key)
+            if root and not isTeammate(key) then
                 local d = (Cam.CFrame.Position - root.Position).Magnitude
-                if d <= cfg.maxDist then candidates[#candidates + 1] = { plr = plr, o = o, d = d, root = root } end
+                if d <= cfg.maxDist then candidates[#candidates + 1] = { plr = key, o = o, d = d, root = root, c = c } end
             end
         end
         table.sort(candidates, function(a, b) return a.d < b.d end)
@@ -657,9 +949,9 @@ conn(RunService.RenderStepped:Connect(function()
             local limit = (cfg.maxTargets > 0) and math.min(cfg.maxTargets, #candidates) or #candidates
             local shown = {}
             for i = 1, limit do shown[candidates[i].plr] = true end
-            for plr, o in pairs(objs) do
-                if shown[plr] then
-                    local ok = pcall(renderEsp, plr, o)
+            for key, o in pairs(objs) do
+                if shown[key] then
+                    local ok = pcall(renderEsp, key, o)
                     if not ok then hide(o) end
                 else
                     hide(o)
@@ -669,6 +961,7 @@ conn(RunService.RenderStepped:Connect(function()
             for _, o in pairs(objs) do hide(o) end
         end
 
+        pcall(renderChams, candidates)
         pcall(renderOffscreenArrows, candidates)
         pcall(renderRadar, candidates)
     end
@@ -677,20 +970,24 @@ conn(RunService.RenderStepped:Connect(function()
     if cfg.aim then
         fovCircle.Position = UIS:GetMouseLocation(); fovCircle.Radius = cfg.fov
         -- gentle thickness breathing on the FOV ring -- a cheap sine, no tween object needed since
-        -- Drawing isn't tweenable, just gives the circle a pulse like the reference's "visualize" ring
+        -- Drawing isn't tweenable
         fovCircle.Thickness = 1 + math.sin(now * 2.2) * 0.5 + 0.5
         -- ACCENT isn't declared yet at this point in the file (the UI section comes later), so the
         -- accent color is hardcoded here to match it rather than referencing the not-yet-local upvalue
-        fovCircle.Color = aimHeld() and Color3.fromRGB(80, 160, 255) or Color3.new(1, 1, 1)
-        if aimHeld() then
+        local held = aimHeld() and not menuOpen
+        fovCircle.Color = held and Color3.fromRGB(80, 160, 255) or Color3.new(1, 1, 1)
+        if held then
             local okT, t = pcall(getTarget)
             if okT and t then pcall(aimAt, t, dt) end
+        else
+            lockedPlr = nil; mouseRem = Vector2.new()
         end
     end
     pcall(doRapidFire, dt)
     local ok2 = pcall(doTriggerBot)
     if not ok2 then triggerQueued = false end
 end))
+
 
 -- ------------------------------------------------------------ skin/weapon unlocker (Rivals only)
 -- Rivals-style skin changers are client-side cosmetic swaps, not a server unlock: they clone a skin
@@ -856,7 +1153,7 @@ local ACCENT = Color3.fromRGB(80, 160, 255)
 local BG, PANEL, ROW = Color3.fromRGB(14, 15, 20), Color3.fromRGB(20, 21, 27), Color3.fromRGB(27, 28, 36)
 
 local gui = mk("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSpawn = false, Enabled = false, DisplayOrder = 999 },
-    (gethui and gethui()) or game:GetService("CoreGui"))
+    guiParent)
 local main = mk("Frame", { Size = UDim2.fromOffset(600, 460), Position = UDim2.fromOffset(100, 100),
     BackgroundColor3 = BG, BorderSizePixel = 0, ClipsDescendants = true }, gui)
 mk("UICorner", { CornerRadius = UDim.new(0, 12) }, main)
@@ -1096,7 +1393,7 @@ end)
 mk("TextLabel", { Size = UDim2.fromOffset(160, 18), Position = UDim2.fromOffset(48, 8), BackgroundTransparency = 1,
     Text = "Lil Cheat", Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left }, header)
 mk("TextLabel", { Size = UDim2.fromOffset(160, 14), Position = UDim2.fromOffset(48, 25), BackgroundTransparency = 1,
-    Text = "INSERT to hide", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Color3.fromRGB(200, 202, 212), TextXAlignment = Enum.TextXAlignment.Left }, header)
+    Text = "INSERT / RShift to hide", Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Color3.fromRGB(200, 202, 212), TextXAlignment = Enum.TextXAlignment.Left }, header)
 
 local searchBox = mk("TextBox", { Size = UDim2.fromOffset(150, 26), Position = UDim2.new(1, -160, 0, 10),
     BackgroundColor3 = Color3.fromRGB(26, 28, 36), BackgroundTransparency = 0.25, BorderSizePixel = 0,
@@ -1476,6 +1773,7 @@ toggle(colA, "Aimbot enabled", "aim"); toggle(colA, "Hold to aim (off = always o
 toggle(colA, "Visibility check", "visCheck"); toggle(colA, "Show FOV circle", "showFov")
 cycle(colA, "Aim key", "aimKeyIdx", AIM_KEYS)
 cycle(colA, "Hitbox", "partIdx", PARTS)
+cycle(colA, "Target priority", "priorityIdx", PRIORITIES)
 cycle(colA, "Curve", "curveIdx", CURVES)
 slider(colA, "FOV radius", "fov", 20, 500)
 slider(colA, "Smoothing", "smooth", 0.02, 1, "%.2f")
@@ -1501,6 +1799,7 @@ toggle(pVisuals, "ESP enabled", "esp"); toggle(pVisuals, "Box", "box"); toggle(p
 toggle(pVisuals, "Health bar", "health"); toggle(pVisuals, "Distance", "dist"); toggle(pVisuals, "Tracers", "tracers")
 toggle(pVisuals, "Classic red/green colors", "classicColors")
 cycle(pVisuals, "Box style", "boxStyleIdx", BOX_STYLES)
+toggle(pVisuals, "Chams (Highlight, no Drawing needed)", "chams")
 
 sectionLabel(pVisuals, "SKELETON")
 cycle(pVisuals, "Skeleton color", "boneColorIdx", BONE_COLORS)
@@ -1513,6 +1812,8 @@ toggle(pVisuals, "Radar (bottom-left)", "radar")
 
 sectionLabel(pWorld, "FILTERS")
 toggle(pWorld, "Team check", "teamCheck")
+toggle(pWorld, "Auto-detect FFA (ignore teams)", "autoFfa")
+toggle(pWorld, "Include NPCs / bots", "npcs")
 slider(pWorld, "Max ESP distance", "maxDist", 100, 5000)
 sectionLabel(pWorld, "PERFORMANCE")
 slider(pWorld, "ESP update rate (Hz)", "espRate", 10, 60)
@@ -1730,7 +2031,7 @@ end)
 -- scale-pop open/close instead of an instant on/off (the panel's breathing border glow is handled by
 -- the mainStroke loop set up right after the panel was created, up with the background photo code)
 local FULL_SIZE = main.Size
-local menuOpen = false
+menuOpen = false
 local mainScale = mk("UIScale", { Scale = 1 }, main)
 
 local function openMenu()
@@ -1747,7 +2048,7 @@ local function closeMenu()
 end
 
 conn(UIS.InputBegan:Connect(function(i)
-    if i.KeyCode == MENU_KEY then
+    if i.KeyCode == MENU_KEY or i.KeyCode == Enum.KeyCode.RightShift then
         menuOpen = not menuOpen
         if menuOpen then openMenu() else closeMenu() end
     end
